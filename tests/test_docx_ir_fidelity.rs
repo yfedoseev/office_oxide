@@ -2420,3 +2420,42 @@ fn test_written_nested_list_keeps_children_under_their_parent() {
         .bytes();
     assert_nested_order(&Document::from_reader(Cursor::new(bytes), DocumentFormat::Docx).unwrap());
 }
+
+#[test]
+fn test_inline_picture_stays_with_its_nested_list_item_in_a_cell() {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nphoto";
+    let mut doc = Docx::new(
+        r#"<w:tbl><w:tr><w:tc>
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+          <w:r><w:t>Parent</w:t></w:r></w:p>
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>
+          <w:r><w:t>Before</w:t></w:r>
+          <w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
+            <wp:extent cx="100" cy="100"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+            <pic:blipFill><a:blip r:embed="PHOTO"/></pic:blipFill></pic:pic></a:graphicData>
+            </a:graphic></wp:inline></w:drawing></w:r><w:r><w:t>After</w:t></w:r></w:p>
+        </w:tc></w:tr></w:tbl>"#,
+    );
+    let part = PartName::new("/word/media/photo.png").unwrap();
+    doc.w.add_part(&part, "image/png", PNG).unwrap();
+    let rid = doc
+        .w
+        .add_part_rel(&doc.doc_part, rel_types::IMAGE, "media/photo.png");
+    doc.body = doc.body.replace("PHOTO", &rid);
+    let ir = doc.ir();
+    let Element::Table(table) = first(&ir) else {
+        panic!("expected table")
+    };
+    let [Element::List(list)] = table.rows[0].cells[0].content.as_slice() else {
+        panic!("expected a list in the cell");
+    };
+    let parent = &list.items[0];
+    assert!(matches!(parent.content.as_slice(), [Element::Paragraph(_)]));
+    let child = &parent.nested.as_ref().unwrap().items[0];
+    let [Element::Paragraph(text), Element::Image(image)] = child.content.as_slice() else {
+        panic!("expected the picture in the nested item, got {:?}", child.content);
+    };
+    assert_eq!(para_text(text), "BeforeAfter");
+    assert_eq!(image.data.as_deref(), Some(PNG));
+}

@@ -1897,7 +1897,7 @@ fn convert_list_group(
 ) -> Element {
     let mut first_properties = Some(first_properties);
     let mut items = Vec::new();
-    let mut item_styles: Vec<Option<String>> = Vec::new();
+    let mut source_items = Vec::new();
     let mut is_ordered = false;
     // How many items at the group's own (shallowest) level this group
     // contributes — used to advance `numbering_counts` for
@@ -1968,7 +1968,7 @@ fn convert_list_group(
                     top_level_item_count += 1;
                 }
                 items.push((nr.ilvl, convert_paragraph_inline(p, doc)));
-                item_styles.push(paragraph_style_name(p, doc));
+                source_items.push((nr.ilvl, p));
                 *i += 1;
                 continue;
             }
@@ -1997,9 +1997,7 @@ fn convert_list_group(
 
     // Build nested list structure from flat (ilvl, content) pairs
     let mut list = crate::ir::build_nested_list(is_ordered, &items, 0);
-    crate::ir::assign_list_item_styles(&mut list, &mut item_styles.into_iter());
-    let mut next_item = 0;
-    apply_level_markers(&mut list, &items, &mut next_item, &markers, top_ilvl);
+    finish_list_items(&mut list, &mut source_items.into_iter().peekable(), &markers, top_ilvl, doc);
     list.start_number = start_number;
     list.style = style;
     Element::List(list)
@@ -2041,22 +2039,17 @@ impl<'a> LevelMarker<'a> {
     }
 }
 
-/// Give every list in the tree built from `items` the marker of the
-/// numbering level its items come from. The tree holds `items` in
-/// pre-order, so a running index finds each sub-list's first item and, from
-/// it, the level. The top list keeps the style and start its caller
-/// resolved; only its pattern, alignment and ordered-ness are set here.
-fn apply_level_markers(
+/// The tree visits items in source order. Each item gets its paragraph's style
+/// and inline pictures, and each list gets the marker of its first item's level.
+fn finish_list_items<'p>(
     list: &mut List,
-    items: &[(u8, Vec<InlineContent>)],
-    next_item: &mut usize,
+    source: &mut std::iter::Peekable<impl Iterator<Item = (u8, &'p crate::docx::Paragraph)>>,
     markers: &std::collections::HashMap<u8, LevelMarker<'_>>,
-    // `Some(top level)` for the top list; `None` for a sub-list, whose
-    // level is its first item's.
     top_ilvl: Option<u8>,
+    doc: &Cx<'_, '_>,
 ) {
     let is_top = top_ilvl.is_some();
-    let ilvl = top_ilvl.or_else(|| items.get(*next_item).map(|(l, _)| *l));
+    let ilvl = top_ilvl.or_else(|| source.peek().map(|(level, _)| *level));
     if let Some(m) = ilvl.and_then(|l| markers.get(&l)) {
         list.ordered = m.ordered;
         // The level's text is stored once and copied into every list that
@@ -2072,9 +2065,14 @@ fn apply_level_markers(
         }
     }
     for item in &mut list.items {
-        *next_item += 1;
+        if let Some((_, p)) = source.next() {
+            if let Some(Element::Paragraph(text)) = item.content.first_mut() {
+                text.style = paragraph_style_name(p, doc);
+            }
+            collect_paragraph_inline_images(p, doc, &mut item.content);
+        }
         if let Some(nested) = item.nested.as_mut() {
-            apply_level_markers(nested, items, next_item, markers, None);
+            finish_list_items(nested, source, markers, None, doc);
         }
     }
 }
