@@ -2273,15 +2273,11 @@ fn write_docx_element(
             if let Some(info) = image_rids.iter().find(|i| i.idx == *idx) {
                 match &info.positioning {
                     ImagePositioning::Inline => {
-                        write_inline_image_run(
-                            w,
-                            (&info.rid, info.linked),
-                            info.width_emu,
-                            info.height_emu,
-                            info.alt_text.as_deref(),
-                            info.decorative,
-                            *image_counter,
-                        );
+                        w.write_event(Event::Start(BytesStart::new("w:p")))
+                            .expect("write p start");
+                        write_inline_image_run(w, info, *image_counter);
+                        w.write_event(Event::End(BytesEnd::new("w:p")))
+                            .expect("write p end");
                     },
                     ImagePositioning::Floating(fi) => {
                         write_floating_image_run(
@@ -2371,7 +2367,17 @@ fn write_rich_paragraph(w: &mut Writer<Vec<u8>>, p: &DocxRichParagraph, links: &
     w.write_event(Event::Start(BytesStart::new("w:p")))
         .expect("write p start");
 
-    let props = &p.props;
+    write_rich_paragraph_content(w, &p.props, &p.runs, links);
+    w.write_event(Event::End(BytesEnd::new("w:p")))
+        .expect("write p end");
+}
+
+fn write_rich_paragraph_content(
+    w: &mut Writer<Vec<u8>>,
+    props: &IrParaProps,
+    runs: &[Run],
+    links: &HyperlinkRids,
+) {
     let has_ppr = props.style.is_some()
         || props.numbering.is_some()
         || props.alignment.is_some()
@@ -2536,9 +2542,9 @@ fn write_rich_paragraph(w: &mut Writer<Vec<u8>>, p: &DocxRichParagraph, links: &
     // relationship collected for it. Adjacent runs sharing a URL share one
     // wrapper, so a styled link stays a single link.
     let mut i = 0usize;
-    while i < p.runs.len() {
-        let url = p.runs[i].hyperlink.as_deref().filter(|u| !u.is_empty());
-        let tooltip = p.runs[i].hyperlink_tooltip.as_deref();
+    while i < runs.len() {
+        let url = runs[i].hyperlink.as_deref().filter(|u| !u.is_empty());
+        let tooltip = runs[i].hyperlink_tooltip.as_deref();
         // A pure `#anchor` URL (empty base) is a same-document link with
         // no relationship at all — `w:anchor` alone. Anything else with a
         // fragment (`https://…#section`) keeps the relationship on the
@@ -2569,25 +2575,22 @@ fn write_rich_paragraph(w: &mut Writer<Vec<u8>>, p: &DocxRichParagraph, links: &
                     ));
                 }
                 w.write_event(Event::Start(link)).expect("write hyperlink");
-                while i < p.runs.len()
-                    && p.runs[i].hyperlink.as_deref().filter(|u| !u.is_empty()) == url
-                    && p.runs[i].hyperlink_tooltip.as_deref() == tooltip
+                while i < runs.len()
+                    && runs[i].hyperlink.as_deref().filter(|u| !u.is_empty()) == url
+                    && runs[i].hyperlink_tooltip.as_deref() == tooltip
                 {
-                    write_run(w, &p.runs[i]);
+                    write_run(w, &runs[i]);
                     i += 1;
                 }
                 w.write_event(Event::End(BytesEnd::new("w:hyperlink")))
                     .expect("write hyperlink end");
             },
             None => {
-                write_run(w, &p.runs[i]);
+                write_run(w, &runs[i]);
                 i += 1;
             },
         }
     }
-
-    w.write_event(Event::End(BytesEnd::new("w:p")))
-        .expect("write p end");
 }
 
 fn write_num_pr(w: &mut Writer<Vec<u8>>, num_id: u32, ilvl: u8) {
@@ -3328,24 +3331,45 @@ fn write_rich_list(
     image_counter: &mut u32,
     links: &HyperlinkRids,
 ) {
+    let inline_image = |e: &DocxElement| {
+        let DocxElement::Image(idx) = e else {
+            return None;
+        };
+        image_rids
+            .iter()
+            .find(|im| im.idx == *idx && matches!(im.positioning, ImagePositioning::Inline))
+    };
     for item_elems in &rl.items {
-        // Wrap item elements in a ListParagraph with numbering
-        for (i, elem) in item_elems.iter().enumerate() {
-            match elem {
-                DocxElement::RichParagraph(rp) => {
-                    let mut new_props = rp.props.clone();
-                    if i == 0 {
-                        new_props.style = Some("ListParagraph".to_string());
-                        new_props.numbering = Some((rl.num_id, rl.level));
-                    }
-                    let new_p = DocxRichParagraph {
-                        runs: rp.runs.clone(),
-                        props: new_props,
-                    };
-                    write_rich_paragraph(w, &new_p, links);
-                },
-                other => write_docx_element(w, other, image_rids, image_counter, links),
+        let mut remaining = item_elems.as_slice();
+        // Inline pictures follow the paragraph in the IR. Write their runs
+        // inside the numbered paragraph so Word keeps the list continuous.
+        let numbered = match remaining {
+            [DocxElement::RichParagraph(p), rest @ ..] => {
+                remaining = rest;
+                Some((p.runs.as_slice(), p.props.clone()))
+            },
+            [first, ..] if inline_image(first).is_some() => Some((&[][..], IrParaProps::default())),
+            _ => None,
+        };
+        if let Some((runs, mut props)) = numbered {
+            props.style = Some("ListParagraph".to_string());
+            props.numbering = Some((rl.num_id, rl.level));
+            w.write_event(Event::Start(BytesStart::new("w:p")))
+                .expect("write p start");
+            write_rich_paragraph_content(w, &props, runs, links);
+            while let [first, rest @ ..] = remaining {
+                let Some(info) = inline_image(first) else {
+                    break;
+                };
+                *image_counter += 1;
+                write_inline_image_run(w, info, *image_counter);
+                remaining = rest;
             }
+            w.write_event(Event::End(BytesEnd::new("w:p")))
+                .expect("write p end");
+        }
+        for elem in remaining {
+            write_docx_element(w, elem, image_rids, image_counter, links);
         }
     }
 }
@@ -3611,17 +3635,7 @@ fn write_blip(w: &mut Writer<Vec<u8>>, (rid, linked): (&str, bool)) {
     w.write_event(Event::Empty(blip)).expect("write blip");
 }
 
-fn write_inline_image_run(
-    w: &mut Writer<Vec<u8>>,
-    rid: (&str, bool),
-    width_emu: u64,
-    height_emu: u64,
-    alt_text: Option<&str>,
-    decorative: bool,
-    pic_id: u32,
-) {
-    w.write_event(Event::Start(BytesStart::new("w:p")))
-        .expect("write p start");
+fn write_inline_image_run(w: &mut Writer<Vec<u8>>, info: &ImageInfo, pic_id: u32) {
     w.write_event(Event::Start(BytesStart::new("w:r")))
         .expect("write r start");
     w.write_event(Event::Start(BytesStart::new("w:drawing")))
@@ -3633,12 +3647,12 @@ fn write_inline_image_run(
 
     // wp:extent
     let mut extent = BytesStart::new("wp:extent");
-    extent.push_attribute(("cx", width_emu.to_string().as_str()));
-    extent.push_attribute(("cy", height_emu.to_string().as_str()));
+    extent.push_attribute(("cx", info.width_emu.to_string().as_str()));
+    extent.push_attribute(("cy", info.height_emu.to_string().as_str()));
     w.write_event(Event::Empty(extent)).expect("write extent");
 
     // wp:docPr
-    write_picture_doc_pr(w, pic_id, alt_text, decorative);
+    write_picture_doc_pr(w, pic_id, info.alt_text.as_deref(), info.decorative);
 
     // a:graphic
     w.write_event(Event::Start(BytesStart::new("a:graphic")))
@@ -3668,7 +3682,7 @@ fn write_inline_image_run(
     // pic:blipFill
     w.write_event(Event::Start(BytesStart::new("pic:blipFill")))
         .expect("write blipFill start");
-    write_blip(w, rid);
+    write_blip(w, (&info.rid, info.linked));
     w.write_event(Event::Start(BytesStart::new("a:stretch")))
         .expect("write stretch start");
     w.write_event(Event::Empty(BytesStart::new("a:fillRect")))
@@ -3688,8 +3702,8 @@ fn write_inline_image_run(
     off.push_attribute(("y", "0"));
     w.write_event(Event::Empty(off)).expect("write off");
     let mut ext = BytesStart::new("a:ext");
-    ext.push_attribute(("cx", width_emu.to_string().as_str()));
-    ext.push_attribute(("cy", height_emu.to_string().as_str()));
+    ext.push_attribute(("cx", info.width_emu.to_string().as_str()));
+    ext.push_attribute(("cy", info.height_emu.to_string().as_str()));
     w.write_event(Event::Empty(ext)).expect("write ext");
     w.write_event(Event::End(BytesEnd::new("a:xfrm")))
         .expect("write xfrm end");
@@ -3716,8 +3730,6 @@ fn write_inline_image_run(
         .expect("write drawing end");
     w.write_event(Event::End(BytesEnd::new("w:r")))
         .expect("write r end");
-    w.write_event(Event::End(BytesEnd::new("w:p")))
-        .expect("write p end");
 }
 
 fn write_floating_image_run(
