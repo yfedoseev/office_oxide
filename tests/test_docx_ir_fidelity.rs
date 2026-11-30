@@ -2421,29 +2421,35 @@ fn test_written_nested_list_keeps_children_under_their_parent() {
     assert_nested_order(&Document::from_reader(Cursor::new(bytes), DocumentFormat::Docx).unwrap());
 }
 
+const LIST_PHOTO: &[u8] = b"\x89PNG\r\n\x1a\nphoto";
+
+fn list_picture_fixture(mut doc: Docx) -> Docx {
+    let drawing = r#"<w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
+            <wp:extent cx="100" cy="100"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+            <pic:blipFill><a:blip r:embed="PHOTO"/></pic:blipFill></pic:pic></a:graphicData>
+            </a:graphic></wp:inline></w:drawing>"#;
+    let part = PartName::new("/word/media/photo.png").unwrap();
+    doc.w.add_part(&part, "image/png", LIST_PHOTO).unwrap();
+    let rid = doc
+        .w
+        .add_part_rel(&doc.doc_part, rel_types::IMAGE, "media/photo.png");
+    doc.body = doc.body.replace("PICTURE", &drawing.replace("PHOTO", &rid));
+    doc
+}
+
 #[test]
 fn test_inline_picture_stays_with_its_nested_list_item_in_a_cell() {
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nphoto";
-    let mut doc = Docx::new(
+    let doc = Docx::new(
         r#"<w:tbl><w:tr><w:tc>
         <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
           <w:r><w:t>Parent</w:t></w:r></w:p>
         <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr>
           <w:r><w:t>Before</w:t></w:r>
-          <w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
-            <wp:extent cx="100" cy="100"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-            <a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
-            <pic:blipFill><a:blip r:embed="PHOTO"/></pic:blipFill></pic:pic></a:graphicData>
-            </a:graphic></wp:inline></w:drawing></w:r><w:r><w:t>After</w:t></w:r></w:p>
+          <w:r>PICTURE</w:r><w:r><w:t>After</w:t></w:r></w:p>
         </w:tc></w:tr></w:tbl>"#,
     );
-    let part = PartName::new("/word/media/photo.png").unwrap();
-    doc.w.add_part(&part, "image/png", PNG).unwrap();
-    let rid = doc
-        .w
-        .add_part_rel(&doc.doc_part, rel_types::IMAGE, "media/photo.png");
-    doc.body = doc.body.replace("PHOTO", &rid);
-    let ir = doc.ir();
+    let ir = list_picture_fixture(doc).ir();
     let Element::Table(table) = first(&ir) else {
         panic!("expected table")
     };
@@ -2457,5 +2463,93 @@ fn test_inline_picture_stays_with_its_nested_list_item_in_a_cell() {
         panic!("expected the picture in the nested item, got {:?}", child.content);
     };
     assert_eq!(para_text(text), "BeforeAfter");
-    assert_eq!(image.data.as_deref(), Some(PNG));
+    assert_eq!(image.data.as_deref(), Some(LIST_PHOTO));
+}
+
+#[test]
+fn test_list_picture_honours_effective_run_visibility() {
+    let style =
+        r#"<w:style w:type="character" w:styleId="Hidden"><w:rPr><w:vanish/></w:rPr></w:style>"#;
+    for (props, visible) in [
+        ("<w:vanish/>", false),
+        (r#"<w:rStyle w:val="Hidden"/>"#, false),
+        (r#"<w:rStyle w:val="Hidden"/><w:vanish w:val="0"/>"#, true),
+    ] {
+        let body = format!(
+            r#"<w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr>
+            <w:r><w:t>Visible text</w:t></w:r><w:r><w:rPr>{props}</w:rPr>PICTURE</w:r></w:p>"#
+        );
+        let bytes = list_picture_fixture(Docx::new(&body).styles(style)).bytes();
+        for include_hidden in [false, true] {
+            let mut options = office_oxide::options::ParseOptions::default();
+            options.include_hidden_text = include_hidden;
+            let ir = Document::from_reader_with(
+                Cursor::new(bytes.clone()),
+                DocumentFormat::Docx,
+                &options,
+            )
+            .unwrap()
+            .to_ir();
+            let Element::List(list) = first(&ir) else {
+                panic!("expected list")
+            };
+            let content = &list.items[0].content;
+            assert!(
+                matches!(content.first(), Some(Element::Paragraph(p)) if para_text(p) == "Visible text")
+            );
+            assert_eq!(
+                content.len(),
+                if visible || include_hidden { 2 } else { 1 },
+                "{props}, include_hidden={include_hidden}"
+            );
+            if let Some(image) = content.get(1) {
+                assert!(
+                    matches!(image, Element::Image(im) if im.data.as_deref() == Some(LIST_PHOTO))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_list_pictures_round_trip_with_children_and_siblings() {
+    // The second parent contains only pictures. Both kinds of parent must
+    // retain their numbered paragraph when the writer emits the drawing runs.
+    let para = |level, runs| {
+        format!(
+            r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="1"/></w:numPr></w:pPr>{runs}</w:p>"#
+        )
+    };
+    let body = [
+        para(0, "<w:r><w:t>Parent</w:t>PICTURE</w:r>"),
+        para(1, "<w:r><w:t>Child</w:t></w:r>"),
+        para(0, "<w:r>PICTURE</w:r><w:r>PICTURE</w:r>"),
+        para(0, "<w:r><w:t>Sibling</w:t></w:r>"),
+    ]
+    .concat();
+    let source = list_picture_fixture(Docx::new(&body)).ir();
+    let again = Document::from_reader(Cursor::new(docx_bytes(&source)), DocumentFormat::Docx)
+        .unwrap()
+        .to_ir();
+    let [Element::List(list)] = again.sections[0].elements.as_slice() else {
+        panic!("expected one continuous list")
+    };
+    let [parent, pictures, sibling] = list.items.as_slice() else {
+        panic!("expected three top-level items")
+    };
+    assert!(
+        matches!(parent.content.as_slice(), [Element::Paragraph(p), Element::Image(im)] if para_text(p)=="Parent" && im.data.as_deref()==Some(LIST_PHOTO))
+    );
+    let child = &parent.nested.as_ref().unwrap().items[0];
+    assert!(matches!(child.content.as_slice(), [Element::Paragraph(p)] if para_text(p)=="Child"));
+    assert_eq!(pictures.content.len(), 2);
+    assert!(
+        pictures
+            .content
+            .iter()
+            .all(|e| matches!(e, Element::Image(im) if im.data.as_deref()==Some(LIST_PHOTO)))
+    );
+    assert!(
+        matches!(sibling.content.as_slice(), [Element::Paragraph(p)] if para_text(p)=="Sibling")
+    );
 }

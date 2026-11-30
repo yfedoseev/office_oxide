@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- DOCX conversion preserves inline pictures in their list item, including nested items and lists inside table cells.
+- DOCX conversion preserves inline pictures in their list item, including nested items and lists inside table cells. Hidden runs follow the document’s visibility settings. Writing the IR back to DOCX keeps the pictures in the numbered paragraph so child items stay under their parent.
 
 ## [0.1.17] - 2026-11-10
 

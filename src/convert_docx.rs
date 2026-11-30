@@ -1154,9 +1154,17 @@ fn paragraph_plain_text(p: &Paragraph) -> String {
 /// nodes right after the surrounding text paragraph.
 fn collect_paragraph_inline_images(
     p: &crate::docx::Paragraph,
-    doc: &crate::docx::DocxDocument,
+    doc: &Cx<'_, '_>,
     out: &mut Vec<Element>,
 ) {
+    let visibility = crate::docx::text::HiddenCtx {
+        styles: doc.styles.as_ref(),
+        paragraph_style_id: p
+            .properties
+            .as_ref()
+            .and_then(|props| props.style_id.as_deref()),
+        table: doc.table.map(|(_, layer)| &layer.run),
+    };
     for pc in &p.content {
         let runs: &[crate::docx::Run] = match pc {
             crate::docx::ParagraphContent::Run(r) => std::slice::from_ref(r),
@@ -1165,7 +1173,7 @@ fn collect_paragraph_inline_images(
         for run in runs {
             for rc in &run.content {
                 if let crate::docx::RunContent::Drawing(d) = rc {
-                    if !d.inline {
+                    if !d.inline || visibility.is_hidden(run) {
                         continue;
                     }
                     // A linked picture has no bytes in the package, only

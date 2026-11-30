@@ -263,15 +263,15 @@ fn split_headers_footers(doc: &DocxDocument, ctx: &MarkdownCtx) -> (Vec<String>,
 /// the enclosing paragraph's style, since `<w:vanish/>` is inherited from
 /// a character or paragraph style as readily as set directly on the run.
 #[derive(Clone, Copy)]
-struct HiddenCtx<'a> {
-    styles: Option<&'a StyleSheet>,
-    paragraph_style_id: Option<&'a str>,
+pub(crate) struct HiddenCtx<'a> {
+    pub(crate) styles: Option<&'a StyleSheet>,
+    pub(crate) paragraph_style_id: Option<&'a str>,
     /// The run formatting the enclosing table cell's style gives it.
-    table: Option<&'a RunProperties>,
+    pub(crate) table: Option<&'a RunProperties>,
 }
 
 impl HiddenCtx<'_> {
-    fn is_hidden(&self, run: &Run) -> bool {
+    pub(crate) fn is_hidden(&self, run: &Run) -> bool {
         if crate::read_options::include_hidden_text() {
             return false;
         }
