@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Legacy `.doc`: bullet lists are no longer read as ordered lists.** Only the number-format code `0xFF` (no numbering) counted as unnumbered, so a bullet (`0x17`) came out as `ordered: true`. The flag that says whether a list has one level or nine was also read from inside the linked-style array, two bytes early, so a nine-level list with no linked styles was taken for a one-level list and every list after it got another list's format and start number. Reported by @l0gicgate.
+
 ## [0.1.17] - 2026-11-10
 
 ### Added
