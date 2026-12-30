@@ -29,22 +29,28 @@
 //! `start_at`/`nfc`, and a formatting-only override with no `fStartAt`
 //! doesn't change either.
 
+/// `msonfcBullet` ([MS-OSHARED] §2.2.1.3 MSONFC): the level is a bullet.
+const MSONFC_BULLET: u8 = 0x17;
+/// `msonfcNone` ([MS-OSHARED] §2.2.1.3 MSONFC): the level displays no
+/// numbering.
+const MSONFC_NONE: u8 = 0xFF;
+
 /// One list level's declared numbering, from an `LVL`'s `LVLF`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ListLevel {
     /// `LVLF.iStartAt` — the number sequence's start-at value for this
-    /// level (only meaningful when `nfc != 0xFF`).
+    /// level (only meaningful when [`ListLevel::is_numbered`]).
     pub start_at: i32,
-    /// `LVLF.nfc` (`MSONFC`) — the number-format code. `0xFF` means "no
-    /// number style", i.e. this level is a bullet, not a numbered level.
+    /// `LVLF.nfc` (`MSONFC`) — the number-format code. `0x17` is a bullet
+    /// and `0xFF` displays no numbering; every other code is a number style.
     pub nfc: u8,
 }
 
 impl ListLevel {
-    /// `true` when this level has a real number sequence (bullet lists use
-    /// `nfc == 0xFF`, per [MS-DOC] §2.9.191 MSONFC).
+    /// `true` when this level has a real number sequence, i.e. it is neither
+    /// a bullet (`0x17`) nor a level without numbering (`0xFF`).
     pub fn is_numbered(&self) -> bool {
-        self.nfc != 0xFF
+        !matches!(self.nfc, MSONFC_BULLET | MSONFC_NONE)
     }
 }
 
@@ -176,9 +182,10 @@ fn parse_plf_lst(data: &[u8]) -> Vec<ListDef> {
             break;
         }
         let lsid = i32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-        // Offset 24 (0-based within the 28-byte LSTF): the fSimpleList /
-        // unused1 / fAutoNum / unused2 / fHybrid / reserved1 bitfield byte.
-        let flags = data[pos + 24];
+        // [MS-DOC] §2.9.147 LSTF: lsid (4 bytes), tplc (4), rgistdPara (18),
+        // then at offset 26 the fSimpleList / unused1 / fAutoNum / unused2 /
+        // fHybrid / reserved1 bitfield byte.
+        let flags = data[pos + 26];
         let f_simple_list = (flags & 0x01) != 0;
         lstfs.push(LstfInfo {
             lsid,
@@ -362,8 +369,8 @@ mod tests {
         let lstf_start = plf_lst_start + 2;
         data[lstf_start..lstf_start + 4].copy_from_slice(&0x44F53D09u32.to_le_bytes()); // lsid
         data[lstf_start + 4..lstf_start + 8].copy_from_slice(&0x31200A2Cu32.to_le_bytes()); // tplc
-        // rgistdPara[9] left as zero; flags byte (offset 24) = 0 -> fSimpleList=0 (9 levels).
-        data[lstf_start + 24] = 0x00;
+        write_unlinked_rgistd_para(&mut data, lstf_start);
+        data[lstf_start + 26] = 0x00; // fSimpleList = 0 (9 levels)
 
         // LVL array begins at fcPlfLst + lcbPlfLst = 0x0536 + 0x1E = 0x0554.
         let mut pos = 0x0554usize;
@@ -387,6 +394,12 @@ mod tests {
         data[lfo_start + 12] = 0; // clfolvl = 0
 
         data
+    }
+
+    /// Fill an `LSTF`'s `rgistdPara` with `0x0FFF`, the value required for a
+    /// level with no linked style ([MS-DOC] §2.9.147).
+    fn write_unlinked_rgistd_para(data: &mut [u8], lstf_start: usize) {
+        data[lstf_start + 8..lstf_start + 26].copy_from_slice(&[0xFF, 0x0F].repeat(9));
     }
 
     /// Write one `LVL` at `pos`, return the offset just past it.
@@ -423,7 +436,56 @@ mod tests {
         assert!(lvl1.is_numbered());
 
         let lvl2 = fmt.level_for(1, 2).expect("ilfo=1, ilvl=2 must resolve");
-        assert!(!lvl2.is_numbered(), "nfc=0xFF must report as unnumbered (a bullet level)");
+        assert!(!lvl2.is_numbered(), "nfc=0xFF must report as unnumbered");
+    }
+
+    /// `fSimpleList` follows `rgistdPara`. Read from inside that array, a
+    /// nine-level list with no linked styles passes for a one-level list,
+    /// and every list after it is given the wrong `LVL`.
+    #[test]
+    fn test_simple_list_flag_is_read_after_the_linked_style_array() {
+        // Three lists: nine-level bullets, one-level decimal, nine-level roman.
+        let lists: [(u32, u8, i32, u8); 3] =
+            [(1, 0x00, 1, 0x17), (2, 0x01, 5, 0x00), (3, 0x00, 7, 0x02)];
+
+        let mut table = vec![0u8; 0x1000];
+        table[..2].copy_from_slice(&3u16.to_le_bytes()); // cLst
+        let mut pos = 2 + lists.len() * 28;
+        let lcb_plf_lst = pos as u32;
+        for (i, &(lsid, flags, start_at, nfc)) in lists.iter().enumerate() {
+            let lstf_start = 2 + i * 28;
+            table[lstf_start..lstf_start + 4].copy_from_slice(&lsid.to_le_bytes());
+            write_unlinked_rgistd_para(&mut table, lstf_start);
+            table[lstf_start + 26] = flags;
+            let level_count = if flags & 0x01 != 0 { 1 } else { 9 };
+            for ilvl in 0..level_count {
+                pos = write_test_lvl(&mut table, pos, start_at + ilvl, nfc, 0, 0, 1);
+            }
+        }
+
+        let fc_plf_lfo = pos;
+        table[pos..pos + 4].copy_from_slice(&3u32.to_le_bytes()); // lfoMac
+        for (i, &(lsid, ..)) in lists.iter().enumerate() {
+            let lfo_start = pos + 4 + i * 16;
+            table[lfo_start..lfo_start + 4].copy_from_slice(&lsid.to_le_bytes());
+        }
+
+        let fmt = ListFormatting::parse(&table, 0, lcb_plf_lst, fc_plf_lfo as u32, 4 + 3 * 16);
+        let level = |ilfo, ilvl| fmt.level_for(ilfo, ilvl).expect("every list must resolve");
+        let expect = |start_at, nfc| ListLevel { start_at, nfc };
+        assert_eq!(level(1, 0), expect(1, 0x17));
+        assert_eq!(level(1, 8), expect(9, 0x17), "a nine-level list keeps its last level");
+        assert_eq!(level(2, 0), expect(5, 0x00), "the list after a nine-level one");
+        assert_eq!(level(3, 0), expect(7, 0x02), "the list after a one-level one");
+        assert_eq!(level(3, 8), expect(15, 0x02));
+    }
+
+    #[test]
+    fn test_only_bullet_and_no_numbering_codes_are_unnumbered() {
+        let unnumbered: Vec<u8> = (0..=0xFF)
+            .filter(|&nfc| !ListLevel { start_at: 1, nfc }.is_numbered())
+            .collect();
+        assert_eq!(unnumbered, [0x17, 0xFF]);
     }
 
     /// The real-world override shape: a corpus file literally

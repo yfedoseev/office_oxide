@@ -1839,38 +1839,35 @@ mod tests {
         let Element::List(list) = &els[0] else {
             panic!("expected a List element, got {els:#?}");
         };
-        assert!(list.ordered, "nfc != 0xFF must render as an ordered list");
+        assert!(list.ordered, "a decimal level must render as an ordered list");
         assert_eq!(list.start_number, Some(5), "iStartAt = 5 must reach List::start_number");
     }
 
-    /// A level whose `nfc == 0xFF` (a bullet level) must never report
-    /// `start_number`, even when its `iStartAt` happens to be non-1.
+    /// A bullet level (`nfc == 0x17`) or one without numbering (`0xFF`) must
+    /// render as an unordered list and never report `start_number`, even when
+    /// its `iStartAt` happens to be non-1.
     #[test]
-    fn test_bullet_level_never_gets_a_start_number() {
-        let list_formatting = crate::doc::ListFormatting::from_parts(
-            vec![(
-                1,
-                vec![crate::doc::ListLevel {
-                    start_at: 7,
-                    nfc: 0xFF,
-                }],
-            )],
-            vec![1],
-        );
-        let props = PapProps {
-            ilvl: Some(0),
-            ilfo: Some(1),
-            ..PapProps::default()
-        };
-        let p = para("Bulleted", props);
-        let mut els = Vec::new();
-        walk_paragraphs(&[p], false, &mut els, &list_formatting);
+    fn test_bullet_level_is_unordered_and_never_gets_a_start_number() {
+        for nfc in [0x17, 0xFF] {
+            let list_formatting = crate::doc::ListFormatting::from_parts(
+                vec![(1, vec![crate::doc::ListLevel { start_at: 7, nfc }])],
+                vec![1],
+            );
+            let props = PapProps {
+                ilvl: Some(0),
+                ilfo: Some(1),
+                ..PapProps::default()
+            };
+            let p = para("Bulleted", props);
+            let mut els = Vec::new();
+            walk_paragraphs(&[p], false, &mut els, &list_formatting);
 
-        let Element::List(list) = &els[0] else {
-            panic!("expected a List element, got {els:#?}");
-        };
-        assert!(!list.ordered);
-        assert_eq!(list.start_number, None);
+            let Element::List(list) = &els[0] else {
+                panic!("expected a List element, got {els:#?}");
+            };
+            assert!(!list.ordered, "nfc {nfc:#04X}");
+            assert_eq!(list.start_number, None, "nfc {nfc:#04X}");
+        }
     }
 
     /// A declared `iStartAt == 1` (the default) must not set
